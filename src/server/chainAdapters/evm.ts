@@ -27,7 +27,7 @@ interface RpcTransaction {
   transactionIndex: string | null;
 }
 
-interface RpcLog { address: string; topics: string[]; data: string; blockNumber: string; transactionHash: string; }
+interface RpcLog { address: string; topics: string[]; data: string; blockNumber: string; transactionHash: string; logIndex: string; }
 
 interface RpcReceipt {
   transactionHash: string;
@@ -145,6 +145,7 @@ async function getRecentTransferLogs(
   fromBlock: bigint,
   toBlock: bigint,
   topics: Array<string | null>,
+  address?: string,
 ): Promise<RpcLog[]> {
   const ranges: Array<{ fromBlock: bigint; toBlock: bigint }> = [];
   for (let start = fromBlock; start <= toBlock; start += BigInt(MAX_LOG_BLOCK_SPAN)) {
@@ -155,9 +156,59 @@ async function getRecentTransferLogs(
       fromBlock: `0x${start.toString(16)}`,
       toBlock: `0x${end.toString(16)}`,
       topics,
+      ...(address ? { address } : {}),
     }]),
   ));
   return batches.flat();
+}
+
+function decodeRecentTransfers(logs: RpcLog[]) {
+  // ERC-721 uses the same event signature but indexes the amount/ID as a fourth topic.
+  const unique = new Map<string, RpcLog>();
+  for (const log of logs) {
+    if (log.topics.length !== 3 || !/^0x[0-9a-f]{64}$/i.test(log.data)) continue;
+    unique.set(`${log.transactionHash}:${log.logIndex}`, log);
+  }
+  const ordered = [...unique.values()].sort((a, b) =>
+    Number(BigInt(b.blockNumber) - BigInt(a.blockNumber) || BigInt(b.logIndex) - BigInt(a.logIndex)));
+  return {
+    transfers: ordered.slice(0, MAX_HISTORY_LOGS).map(log => ({
+      token: log.address,
+      from: `0x${log.topics[1].slice(-40)}`,
+      to: `0x${log.topics[2].slice(-40)}`,
+      rawAmount: BigInt(log.data).toString(),
+      blockNumber: BigInt(log.blockNumber).toString(),
+      transactionHash: log.transactionHash,
+    })),
+    truncated: ordered.length > MAX_HISTORY_LOGS,
+  };
+}
+
+async function inspectRecentTransfers(chain: EvmChainId, address: string, mode: 'address' | 'contract'): Promise<Evidence> {
+  const id = `evm-${mode}-token-transfer-history`;
+  const source = 'EVM eth_getLogs';
+  try {
+    const latest = BigInt(await rpc<string>(chain, 'eth_blockNumber', []));
+    const span = BigInt(MAX_HISTORY_BLOCKS - 1);
+    const from = latest > span ? latest - span : 0n;
+    const padded = `0x${address.slice(2).toLowerCase().padStart(64, '0')}`;
+    const logs = mode === 'contract'
+      ? await getRecentTransferLogs(chain, from, latest, [ERC20_TRANSFER_TOPIC], address)
+      : (await Promise.all([
+        getRecentTransferLogs(chain, from, latest, [ERC20_TRANSFER_TOPIC, null, padded]),
+        getRecentTransferLogs(chain, from, latest, [ERC20_TRANSFER_TOPIC, padded]),
+      ])).flat();
+    const { transfers, truncated } = decodeRecentTransfers(logs);
+    const scope = mode === 'contract' ? 'emitted by this contract' : 'involving this address';
+    return evidence(id, 'Recent ERC-20 transfer history retrieved',
+      `Returned ${transfers.length} standard ERC-20 Transfer events ${scope} in the latest window of up to ${MAX_HISTORY_BLOCKS} blocks.`,
+      'SUPPORTED', 'info', source, { chain, address, fromBlock: from.toString(), toBlock: latest.toString(),
+        transferCount: transfers.length, transfers, truncated, coverage: 'bounded-recent-token-events-only' });
+  } catch {
+    return evidence(`${id}-unavailable`, 'Recent ERC-20 transfer history unavailable',
+      'The RPC could not retrieve the bounded Transfer event window.',
+      'UNKNOWN', 'info', source, { chain, address });
+  }
 }
 
 function isValidEvmChain(chain: string): chain is EvmChainId {
@@ -242,14 +293,14 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
     this.chain = chain;
   }
 
-  private async inspectContractControls(address: string): Promise<Evidence[]> {
+  private async inspectContractControls(address: string, code: string): Promise<Evidence[]> {
     const slots = [
       { key: 'implementation', slot: EIP1967_IMPLEMENTATION_SLOT },
       { key: 'admin', slot: EIP1967_ADMIN_SLOT },
       { key: 'beacon', slot: EIP1967_BEACON_SLOT },
     ];
     const metadata = { chain: this.chain, address };
-    return Promise.all([
+    const records = await Promise.all([
       ...slots.map(async ({ key, slot }) => {
         try {
           const raw = await rpc<string>(this.chain, 'eth_getStorageAt', [address, slot, 'latest']);
@@ -269,24 +320,52 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
             'UNKNOWN', 'info', 'EVM eth_getStorageAt', { ...metadata, slot });
         }
       }),
-      (async () => {
-        try {
-          const raw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest']);
-          const owner = decodeAddressWord(raw);
-          if (owner === null) throw new Error('Invalid owner() response.');
-          return evidence('evm-contract-owner', 'Contract owner response retrieved',
-            `The contract responded to owner() with ${owner}. This records the interface response only.`,
-            'SUPPORTED', 'info', 'EVM eth_call', { ...metadata, owner });
-        } catch {
-          return evidence('evm-contract-owner-unavailable', 'Contract owner lookup unavailable',
-            'The contract or RPC did not return a decodable standard owner() response.',
-            'UNKNOWN', 'info', 'EVM eth_call', metadata);
-        }
-      })(),
-      evidence('evm-contract-deep-analysis-pending', 'Contract risk coverage remains incomplete',
-        'Vera checks standard EIP-1967 slots and the common owner() interface. Additional evidence is needed for custom proxy patterns, verified source, arbitrary privileged functions and independent security reports.',
-        'UNKNOWN', 'info', 'VERA coverage disclosure', metadata),
+      this.inspectControlGetter(address, 'owner', '0x8da5cb5b'),
+      this.inspectControlGetter(address, 'pendingOwner', '0xe30c3978'),
+      this.inspectControlGetter(address, 'paused', '0x5c975abb'),
     ]);
+    const clone = /^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3$/i.exec(code);
+    if (clone) {
+      const implementation = `0x${clone[1]}`;
+      records.push(evidence('evm-contract-minimal-proxy', 'ERC-1167 minimal proxy detected',
+        `Runtime bytecode matches the standard minimal proxy and delegates to ${implementation}.`,
+        'VERIFIED', 'info', 'EVM eth_getCode', { ...metadata, implementation }));
+    }
+    const beacon = records.find(item => item.id === 'evm-eip1967-beacon')?.metadata?.value;
+    if (typeof beacon === 'string') {
+      records.push(await this.inspectControlGetter(beacon, 'implementation', '0x5c60da1b'));
+    }
+    records.push(evidence('evm-contract-deep-analysis-pending', 'Contract risk coverage remains incomplete',
+      'Additional evidence is needed for custom proxy patterns, verified source, arbitrary privileged functions and independent security reports.',
+      'UNKNOWN', 'info', 'VERA coverage disclosure', metadata));
+    return records;
+  }
+
+  private async inspectControlGetter(
+    address: string,
+    getter: 'owner' | 'pendingOwner' | 'paused' | 'implementation',
+    selector: string,
+  ): Promise<Evidence> {
+    const key = { owner: 'owner', pendingOwner: 'pending-owner', paused: 'paused', implementation: 'beacon-target' }[getter];
+    const id = `evm-contract-${key}`;
+    const source = 'EVM eth_call';
+    const metadata = { chain: this.chain, address };
+    try {
+      const raw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: selector }, 'latest']);
+      const value = getter === 'paused'
+        ? (typeof raw === 'string' && /^0x0{63}[01]$/i.test(raw) ? raw.endsWith('1') : null)
+        : decodeAddressWord(raw);
+      if (value === null || (getter === 'implementation' && value === ZERO_ADDRESS)) {
+        throw new Error('Invalid control response.');
+      }
+      return evidence(id, `${getter}() response retrieved`,
+        `The queried contract returned ${value} from ${getter}().`,
+        'SUPPORTED', 'info', source, { ...metadata, [getter]: value });
+    } catch {
+      return evidence(`${id}-unavailable`, `${getter}() lookup unavailable`,
+        `The contract or RPC did not return a decodable standard ${getter}() response.`,
+        'UNKNOWN', 'info', source, metadata);
+    }
   }
 
   async inspectAddress(request: AddressInvestigationRequest): Promise<Evidence[]> {
@@ -308,28 +387,10 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       contractCodeEvidence(code, this.chain, address),
       evidence('evm-transaction-count', 'Transaction count retrieved', `The RPC returned a transaction count of ${BigInt(transactionCount).toString()} for this address. This is chain data, not a measure of trustworthiness.`, 'VERIFIED', 'info', 'EVM eth_getTransactionCount', { chain: this.chain, address, transactionCount: BigInt(transactionCount).toString() }),
     ];
-    try {
-      const latestHex = await rpc<string>(this.chain, 'eth_blockNumber', []);
-      const latest = BigInt(latestHex);
-      const from = latest > BigInt(MAX_HISTORY_BLOCKS) ? latest - BigInt(MAX_HISTORY_BLOCKS) : 0n;
-      const padded = `0x${address.slice(2).toLowerCase().padStart(64, '0')}`;
-      const [incoming, outgoing] = await Promise.all([
-        getRecentTransferLogs(this.chain, from, latest, [ERC20_TRANSFER_TOPIC, null, padded]),
-        getRecentTransferLogs(this.chain, from, latest, [ERC20_TRANSFER_TOPIC, padded]),
-      ]);
-      const logs = [...incoming, ...outgoing].slice(0, MAX_HISTORY_LOGS);
-      const transfers = logs.map((log) => ({
-        token: log.address, from: `0x${log.topics[1]?.slice(-40) ?? ''}`, to: `0x${log.topics[2]?.slice(-40) ?? ''}`,
-        rawAmount: /^0x[0-9a-fA-F]+$/.test(log.data) ? BigInt(log.data).toString() : null,
-        blockNumber: BigInt(log.blockNumber).toString(), transactionHash: log.transactionHash,
-      }));
-      result.push(evidence('evm-address-token-transfer-history', 'Recent ERC-20 transfer history retrieved', `The RPC returned ${logs.length} standard ERC-20 transfer event(s) in a recent window of up to ${MAX_HISTORY_BLOCKS} blocks, using provider-compatible chunks of at most ${MAX_LOG_BLOCK_SPAN} blocks. This is not a complete wallet history; native transfers, internal calls, non-standard events and older activity are excluded.`, 'SUPPORTED', 'info', 'EVM eth_getLogs', { chain: this.chain, address, fromBlock: from.toString(), toBlock: latest.toString(), transferCount: logs.length, transfers, truncated: incoming.length + outgoing.length > MAX_HISTORY_LOGS, coverage: 'bounded-recent-token-events-only' }));
-    } catch (error) {
-      result.push(evidence('evm-address-token-transfer-history-unavailable', 'Recent ERC-20 transfer history unavailable', 'The RPC could not retrieve the bounded Transfer event window. Provider range limits or unavailable log indexing may be responsible; no conclusion about wallet history can be drawn.', 'UNKNOWN', 'info', 'EVM eth_getLogs', { chain: this.chain, address, providerError: error instanceof Error ? error.message : 'RPC log lookup failed' }));
-    }
+    result.push(await inspectRecentTransfers(this.chain, address, 'address'));
     result.push(evidence('evm-address-risk-analysis-pending', 'Address risk coverage is incomplete', 'This bounded lookup does not include complete native-asset history, full token holdings, approvals, known scam labels, interaction patterns, or address attribution. Do not treat this as a full address security assessment.', 'UNKNOWN', 'info', 'VERA coverage disclosure', { chain: this.chain, address, pendingChecks: ['complete native-asset history', 'full token holdings and approvals', 'external risk intelligence', 'attribution'] }));
     if (code !== '0x' && code !== '0x0') {
-      result.push(...await this.inspectContractControls(address));
+      result.push(...await this.inspectContractControls(address, code));
     }
     return result.slice(0, MAX_EVIDENCE_ITEMS);
   }
@@ -489,7 +550,9 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       { key: 'decimals', selector: '0x313ce567' },
       { key: 'totalSupply', selector: '0x18160ddd' },
     ] as const;
-    const controls = includeContractControls ? this.inspectContractControls(address) : [];
+    const contractEvidence = includeContractControls
+      ? Promise.all([this.inspectContractControls(address, code), inspectRecentTransfers(this.chain, address, 'contract')])
+      : null;
     const values = await Promise.all(calls.map(async (call) => {
       try {
         const raw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: call.selector }, 'latest']);
@@ -536,7 +599,10 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       'UNKNOWN', 'info', 'VERA coverage disclosure',
       { chain: this.chain, address, pendingChecks: ['holder concentration', 'liquidity', 'transfer restrictions', 'privileged controls', 'proxy behavior', 'honeypot behavior', 'external threat intelligence'] },
     ));
-    result.push(...await controls);
+    if (contractEvidence) {
+      const [controls, transfers] = await contractEvidence;
+      result.push(...controls, transfers);
+    }
     return result.slice(0, MAX_EVIDENCE_ITEMS);
   }
 
@@ -563,7 +629,10 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       return result;
     }
 
-    result.push(...await this.inspectContractControls(address));
+    const [controls, transfers] = await Promise.all([
+      this.inspectContractControls(address, code), inspectRecentTransfers(this.chain, address, 'contract'),
+    ]);
+    result.push(...controls, transfers);
     return result;
   }
 }

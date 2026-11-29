@@ -102,16 +102,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const { chainId, investigationType, address } = req.body ?? {};
+    const { chainId, investigationType } = req.body ?? {};
+    const address = typeof req.body?.address === 'string' ? req.body.address.trim() : '';
     if (typeof chainId !== 'string' || !isEvmChainId(chainId) ||
         (investigationType !== 'TOKEN' && investigationType !== 'CONTRACT' && investigationType !== 'ADDRESS') ||
-        typeof address !== 'string' || !address.trim() || address.length > 128) {
-      return json(res, 400, { error: 'Provide a supported EVM chain, TOKEN or CONTRACT investigation type, and an address.' });
+        !/^0x[0-9a-f]{40}$/i.test(address)) {
+      return json(res, 400, { error: 'Choose a supported EVM chain and investigation type, and enter a 0x-prefixed 20-byte address.' });
     }
 
     const chain = CHAIN_REGISTRY[chainId as EvmChainId];
     if (!chain.enabledForInvestigation || process.env.VERA_ENABLE_EVM_INVESTIGATIONS !== 'true' ||
-        !chain.rpcEnvVar || !process.env[chain.rpcEnvVar]) {
+        !chain.rpcEnvVar || !process.env[chain.rpcEnvVar]?.trim()) {
       return json(res, 503, {
         error: `${chain.name} investigations are not enabled yet.`,
         detail: 'The selected chain remains gated until its server-side RPC is configured and verified.'
@@ -156,10 +157,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let evidence: Evidence[];
     try {
       evidence = investigationType === 'TOKEN'
-        ? await adapter.inspectToken({ chain: chainId as EvmChainId, address: address.trim() })
+        ? await adapter.inspectToken({ chain: chainId as EvmChainId, address: address })
         : investigationType === 'CONTRACT'
-          ? await adapter.inspectContract({ chain: chainId as EvmChainId, address: address.trim() })
-          : await adapter.inspectAddress({ chain: chainId as EvmChainId, address: address.trim() });
+          ? await adapter.inspectContract({ chain: chainId as EvmChainId, address: address })
+          : await adapter.inspectAddress({ chain: chainId as EvmChainId, address: address });
     } catch (error) {
       console.error(`VERA EVM ${chainId} ${investigationType} provider error`, error);
       evidence = [{
@@ -171,26 +172,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       }];
     }
 
-    if (/^0x[0-9a-f]{40}$/i.test(address.trim()) && evidence.some(item => item.id === 'evm-contract-code-present')) {
+    if (/^0x[0-9a-f]{40}$/i.test(address) && evidence.some(item => item.id === 'evm-contract-code-present')) {
       if (investigationType !== 'TOKEN') {
         try {
-          const token = await adapter.inspectToken({ chain: chainId as EvmChainId, address: address.trim() }, { includeContractControls: false });
+          const token = await adapter.inspectToken({ chain: chainId as EvmChainId, address: address }, { includeContractControls: false });
           if (token.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED') && token.some(item => item.id === 'evm-token-decimals' && item.state === 'VERIFIED')) {
             evidence.push(...token.filter(item => item.id.startsWith('evm-token-')));
           }
         } catch { /* Preserve original contract evidence. */ }
       }
       if (investigationType === 'TOKEN' || evidence.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED')) {
-        const marketResults = await Promise.all([tokenMarket(chainId as EvmChainId, address.trim()), ...(chainId === 'robinhood' ? [robinhoodTokenData(address.trim())] : [])]);
+        const marketResults = await Promise.all([tokenMarket(chainId as EvmChainId, address), ...(chainId === 'robinhood' ? [robinhoodTokenData(address)] : [])]);
         evidence.push(...marketResults.flat());
         evidence.push({ id: 'evm-token-creator-fees', title: 'Creator earnings not verified', detail: 'Creator, lifetime earnings, claimed and unclaimed fees, and graduation require a verified launchpad or fee-distributor adapter. Trading volume and ordinary pool fees are not creator earnings.', state: 'UNKNOWN', severity: 'info', source: 'VERA coverage disclosure', observedAt: new Date().toISOString() });
       }
     }
 
     const invalid = evidence.some((item) => item.id.endsWith('-invalid'));
+    const providerUnavailable = evidence.some((item) => item.id === 'evm-provider-unavailable');
+    const missingCode = investigationType !== 'ADDRESS' && evidence.some((item) => item.id === 'evm-account-no-contract-code');
     const assessment = {
-      state: invalid ? 'UNKNOWN' as const : 'SUPPORTED' as const,
+      state: invalid || providerUnavailable || missingCode ? 'UNKNOWN' as const : 'SUPPORTED' as const,
       headline: invalid ? 'The supplied EVM address could not be validated' :
+        providerUnavailable ? 'Chain evidence is temporarily unavailable' :
+        missingCode ? 'No contract bytecode observed on this network' :
         investigationType === 'TOKEN' ? 'Token contract evidence collected' : investigationType === 'CONTRACT' ? 'Smart contract evidence collected' : 'Wallet address evidence collected',
       explanation: evidence.some((item) => item.state === 'UNKNOWN')
         ? 'VERA collected only partial evidence. Unavailable checks are not clean results, and this baseline is not a complete security audit.'
@@ -205,7 +210,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
     return json(res, 200, {
-      id, createdAt, inputType: investigationType, input: address.trim(), chainId,
+      id, createdAt, inputType: investigationType, input: address, chainId,
       assessment, usage: { remaining: quota.remaining, dailyLimit: userId ? 10 : 5 }
     });
   } catch (error) {

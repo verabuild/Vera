@@ -232,6 +232,7 @@
   });
 
   async function investigate() {
+    if (runButton.disabled) return;
     $('error').style.display = 'none';
     const address = addressInput.value.trim();
     if (!validAddress.test(address)) {
@@ -241,6 +242,9 @@
       return;
     }
 
+    const chainId = chainSelect.value;
+    const chainLabel = chainSelect.options[chainSelect.selectedIndex].text;
+    const investigationType = type;
     runButton.disabled = true;
     runButton.textContent = 'Collecting on-chain evidence…';
     $('loading').classList.add('visible');
@@ -249,7 +253,7 @@
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ chainId: chainSelect.value, investigationType: type, address })
+        body: JSON.stringify({ chainId, investigationType, address })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -260,8 +264,8 @@
       }
       const casePayload = {
         report: data,
-        type,
-        chainLabel: chainSelect.options[chainSelect.selectedIndex].text,
+        type: investigationType,
+        chainLabel,
         address,
         notes: '',
         savedAt: new Date().toISOString()
