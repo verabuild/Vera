@@ -43,6 +43,7 @@ const HASH_PATTERN = /^0x[a-fA-F0-9]{64}$/;
 const REQUEST_TIMEOUT_MS = 8_000;
 const MAX_EVIDENCE_ITEMS = 20;
 const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const EIP1967_IMPLEMENTATION_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
 const EIP1967_ADMIN_SLOT = '0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103';
 const EIP1967_BEACON_SLOT = '0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50';
@@ -196,6 +197,12 @@ function decodeAbiUint(value: string): bigint | null {
   try { return BigInt(value); } catch { return null; }
 }
 
+function decodeAddressWord(raw: unknown): string | null {
+  return typeof raw === 'string' && /^0x0{24}[0-9a-f]{40}$/i.test(raw)
+    ? `0x${raw.slice(-40)}`
+    : null;
+}
+
 function contractCodeEvidence(code: string, chain: EvmChainId, address: string): Evidence {
   if (code === '0x' || code === '0x0') {
     return evidence(
@@ -233,6 +240,53 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
   constructor(chain: EvmChainId) {
     if (!isValidEvmChain(chain)) throw new Error('Unsupported EVM chain.');
     this.chain = chain;
+  }
+
+  private async inspectContractControls(address: string): Promise<Evidence[]> {
+    const slots = [
+      { key: 'implementation', slot: EIP1967_IMPLEMENTATION_SLOT },
+      { key: 'admin', slot: EIP1967_ADMIN_SLOT },
+      { key: 'beacon', slot: EIP1967_BEACON_SLOT },
+    ];
+    const metadata = { chain: this.chain, address };
+    return Promise.all([
+      ...slots.map(async ({ key, slot }) => {
+        try {
+          const raw = await rpc<string>(this.chain, 'eth_getStorageAt', [address, slot, 'latest']);
+          const value = decodeAddressWord(raw);
+          if (value === null) throw new Error('Invalid EIP-1967 storage word.');
+          if (value === ZERO_ADDRESS) {
+            return evidence(`evm-eip1967-${key}`, `EIP-1967 ${key} slot empty`,
+              `No address was observed in the standard EIP-1967 ${key} slot.`,
+              'SUPPORTED', 'info', 'EVM eth_getStorageAt', { ...metadata, slot, value: null });
+          }
+          return evidence(`evm-eip1967-${key}`, `EIP-1967 ${key} slot populated`,
+            `The standard EIP-1967 ${key} slot contains ${value}.`,
+            'SUPPORTED', 'info', 'EVM eth_getStorageAt', { ...metadata, slot, value });
+        } catch {
+          return evidence(`evm-eip1967-${key}-unavailable`, `EIP-1967 ${key} slot unavailable`,
+            'The RPC did not return a decodable address word for this slot.',
+            'UNKNOWN', 'info', 'EVM eth_getStorageAt', { ...metadata, slot });
+        }
+      }),
+      (async () => {
+        try {
+          const raw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest']);
+          const owner = decodeAddressWord(raw);
+          if (owner === null) throw new Error('Invalid owner() response.');
+          return evidence('evm-contract-owner', 'Contract owner response retrieved',
+            `The contract responded to owner() with ${owner}. This records the interface response only.`,
+            'SUPPORTED', 'info', 'EVM eth_call', { ...metadata, owner });
+        } catch {
+          return evidence('evm-contract-owner-unavailable', 'Contract owner lookup unavailable',
+            'The contract or RPC did not return a decodable standard owner() response.',
+            'UNKNOWN', 'info', 'EVM eth_call', metadata);
+        }
+      })(),
+      evidence('evm-contract-deep-analysis-pending', 'Contract risk coverage remains incomplete',
+        'Vera checks standard EIP-1967 slots and the common owner() interface. Additional evidence is needed for custom proxy patterns, verified source, arbitrary privileged functions and independent security reports.',
+        'UNKNOWN', 'info', 'VERA coverage disclosure', metadata),
+    ]);
   }
 
   async inspectAddress(request: AddressInvestigationRequest): Promise<Evidence[]> {
@@ -275,27 +329,7 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
     }
     result.push(evidence('evm-address-risk-analysis-pending', 'Address risk coverage is incomplete', 'This bounded lookup does not include complete native-asset history, full token holdings, approvals, known scam labels, interaction patterns, or address attribution. Do not treat this as a full address security assessment.', 'UNKNOWN', 'info', 'VERA coverage disclosure', { chain: this.chain, address, pendingChecks: ['complete native-asset history', 'full token holdings and approvals', 'external risk intelligence', 'attribution'] }));
     if (code !== '0x' && code !== '0x0') {
-      const slots = await Promise.all([
-        { key: 'implementation', slot: EIP1967_IMPLEMENTATION_SLOT }, { key: 'admin', slot: EIP1967_ADMIN_SLOT }, { key: 'beacon', slot: EIP1967_BEACON_SLOT },
-      ].map(async ({ key, slot }) => {
-        try {
-          const value = await rpc<string>(this.chain, 'eth_getStorageAt', [address, slot, 'latest']);
-          const candidate = value.length >= 42 ? `0x${value.slice(-40)}` : null;
-          const populated = candidate && !/^0x0{40}$/i.test(candidate);
-          return evidence(`evm-eip1967-${key}`, populated ? `EIP-1967 ${key} slot populated` : `EIP-1967 ${key} slot empty`, populated ? `The standard EIP-1967 ${key} slot contains ${candidate}. This is a proxy-pattern signal requiring independent verification.` : `No non-zero address was observed in the standard EIP-1967 ${key} slot. Custom proxy patterns are not ruled out.`, 'SUPPORTED', 'info', 'EVM eth_getStorageAt', { chain: this.chain, address, slot, value: candidate });
-        } catch {
-          return evidence(`evm-eip1967-${key}-unavailable`, `EIP-1967 ${key} slot unavailable`, 'The RPC could not read this standard proxy storage slot. Proxy status remains unknown.', 'UNKNOWN', 'info', 'EVM eth_getStorageAt', { chain: this.chain, address, slot });
-        }
-      }));
-      result.push(...slots);
-      try {
-        const ownerRaw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: '0x8da5cb5b' }, 'latest']);
-        const owner = /^0x[0-9a-fA-F]{64}$/.test(ownerRaw) ? `0x${ownerRaw.slice(-40)}` : null;
-        result.push(evidence('evm-contract-owner', owner ? 'Contract owner response retrieved' : 'Contract owner response unavailable', owner ? `The contract responded to owner() with ${owner}. Ownership alone does not establish malicious behavior.` : 'The contract did not return a decodable standard owner() response.', owner ? 'SUPPORTED' : 'UNKNOWN', 'info', 'EVM eth_call', { chain: this.chain, address, owner }));
-      } catch {
-        result.push(evidence('evm-contract-owner-unavailable', 'Contract owner lookup unavailable', 'The standard owner() call failed or is unsupported. Owner controls remain unknown.', 'UNKNOWN', 'info', 'EVM eth_call', { chain: this.chain, address }));
-      }
-      result.push(evidence('evm-contract-deep-analysis-pending', 'Contract risk coverage remains incomplete', 'VERA checks standard EIP-1967 slots and the common owner() interface. This does not cover custom proxies, verified source, arbitrary privileged functions, implementation bytecode analysis, or independent security reports.', 'UNKNOWN', 'info', 'VERA coverage disclosure', { chain: this.chain, address, pendingChecks: ['custom proxy patterns', 'verified source', 'privileged function analysis', 'implementation bytecode analysis', 'external security intelligence'] }));
+      result.push(...await this.inspectContractControls(address));
     }
     return result.slice(0, MAX_EVIDENCE_ITEMS);
   }
@@ -429,7 +463,10 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
     return result;
   }
 
-  async inspectToken(request: TokenInvestigationRequest): Promise<Evidence[]> {
+  async inspectToken(
+    request: TokenInvestigationRequest,
+    { includeContractControls = true } = {},
+  ): Promise<Evidence[]> {
     if (request.chain !== this.chain) throw new Error('Adapter chain does not match the requested chain.');
     const address = request.address.trim();
     if (!ADDRESS_PATTERN.test(address)) {
@@ -452,6 +489,7 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       { key: 'decimals', selector: '0x313ce567' },
       { key: 'totalSupply', selector: '0x18160ddd' },
     ] as const;
+    const controls = includeContractControls ? this.inspectContractControls(address) : [];
     const values = await Promise.all(calls.map(async (call) => {
       try {
         const raw = await rpc<string>(this.chain, 'eth_call', [{ to: address, data: call.selector }, 'latest']);
@@ -494,10 +532,11 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
     result.push(evidence(
       'evm-token-risk-coverage-pending',
       'Token risk coverage remains incomplete',
-      'Basic ERC-20 metadata calls do not establish token safety. Holder concentration, liquidity, transfer restrictions, privileged controls, proxy behavior, honeypot behavior, and independent threat intelligence are not assessed here.',
+      'Basic ERC-20 metadata calls do not establish token safety. Holder concentration, liquidity, transfer restrictions, full privileged-control and proxy analysis, honeypot behavior, and independent threat intelligence are outside the scope of this metadata check.',
       'UNKNOWN', 'info', 'VERA coverage disclosure',
       { chain: this.chain, address, pendingChecks: ['holder concentration', 'liquidity', 'transfer restrictions', 'privileged controls', 'proxy behavior', 'honeypot behavior', 'external threat intelligence'] },
     ));
+    result.push(...await controls);
     return result.slice(0, MAX_EVIDENCE_ITEMS);
   }
 
@@ -524,15 +563,7 @@ export class EvmRpcInvestigationAdapter implements EvmInvestigationAdapter {
       return result;
     }
 
-    result.push(evidence(
-      'evm-contract-deep-analysis-pending',
-      'Deep contract risk analysis not yet available',
-      'This baseline adapter confirms runtime bytecode exists. Verified-source analysis, proxy and upgradeability detection, owner/admin controls, dangerous function patterns, and external security intelligence are not yet implemented in this adapter.',
-      'UNKNOWN',
-      'info',
-      'VERA coverage disclosure',
-      { chain: this.chain, address },
-    ));
+    result.push(...await this.inspectContractControls(address));
     return result;
   }
 }
