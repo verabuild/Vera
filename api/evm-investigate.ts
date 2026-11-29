@@ -27,6 +27,30 @@ function statusReport(evidence: Evidence[]) {
   };
 }
 
+
+type MarketPair = { chainId?: string; baseToken?: { address?: string }; pairAddress?: string; dexId?: string; priceUsd?: string; marketCap?: number; fdv?: number; liquidity?: { usd?: number }; volume?: { h24?: number }; txns?: { h24?: { buys?: number; sells?: number } } };
+async function tokenMarket(chainId: EvmChainId, address: string): Promise<Evidence> {
+  const source = 'DEX Screener';
+  const base = { id: 'evm-token-market', title: 'Token market intelligence', severity: 'info' as const, source, observedAt: new Date().toISOString() };
+  const unavailable = (detail: string): Evidence => ({ ...base, detail, state: 'UNKNOWN', metadata: { chainId, address } });
+  const chains: Record<EvmChainId, string> = { ethereum: 'ethereum', base: 'base', bsc: 'bsc', arbitrum: 'arbitrum', polygon: 'polygon', robinhood: 'robinhood', elysium: 'elysium' };
+  const num = (v: unknown): number | null => {
+    if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+    const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  try {
+    const response = await fetch('https://api.dexscreener.com/token-pairs/v1/' + chains[chainId] + '/' + address, { signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });
+    if (!response.ok) return unavailable('Market provider unavailable for this network or token.');
+    const data: unknown = await response.json();
+    if (!Array.isArray(data)) return unavailable('Unexpected market provider response.');
+    const pairs = (data as MarketPair[]).filter(p => p && p.chainId === chains[chainId] && p.baseToken?.address?.toLowerCase() === address.toLowerCase() && /^0x[0-9a-f]{40,64}$/i.test(p.pairAddress ?? ''));
+    pairs.sort((a,b) => (num(b.liquidity?.usd) ?? -1) - (num(a.liquidity?.usd) ?? -1));
+    const p = pairs[0];
+    if (!p) return unavailable('No matching indexed base-token pool was returned. Bonding-curve markets may not be indexed; this is not proof of zero value or trading.');
+    return { ...base, state: 'SUPPORTED', detail: 'Provider-reported snapshot from the matching pool with highest reported liquidity. Volume and trades are pool-specific, not lifetime totals. Market cap and FDV are separate provider estimates.', metadata: { chainId, address, pairAddress: p.pairAddress, dex: p.dexId ?? null, priceUsd: num(p.priceUsd), marketCap: num(p.marketCap), fdv: num(p.fdv), liquidityUsd: num(p.liquidity?.usd), volume24h: num(p.volume?.h24), buys24h: num(p.txns?.h24?.buys), sells24h: num(p.txns?.h24?.sells), indexedPools: pairs.length } };
+  } catch { return unavailable('Market provider request failed or timed out.'); }
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -106,6 +130,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         severity: 'info', source: 'VERA EVM RPC adapter', state: 'UNKNOWN',
         observedAt: new Date().toISOString(), metadata: { chainId, investigationType }
       }];
+    }
+
+    if (/^0x[0-9a-f]{40}$/i.test(address.trim()) && evidence.some(item => item.id === 'evm-contract-code-present')) {
+      if (investigationType !== 'TOKEN') {
+        try {
+          const token = await adapter.inspectToken({ chain: chainId as EvmChainId, address: address.trim() });
+          if (token.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED') && token.some(item => item.id === 'evm-token-decimals' && item.state === 'VERIFIED')) {
+            evidence.push(...token.filter(item => item.id.startsWith('evm-token-')));
+          }
+        } catch { /* Preserve original contract evidence. */ }
+      }
+      if (investigationType === 'TOKEN' || evidence.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED')) {
+        evidence.push(await tokenMarket(chainId as EvmChainId, address.trim()));
+        evidence.push({ id: 'evm-token-creator-fees', title: 'Creator earnings not verified', detail: 'Creator, lifetime earnings, claimed and unclaimed fees, and graduation require a verified launchpad or fee-distributor adapter. Trading volume and ordinary pool fees are not creator earnings.', state: 'UNKNOWN', severity: 'info', source: 'VERA coverage disclosure', observedAt: new Date().toISOString() });
+      }
     }
 
     const invalid = evidence.some((item) => item.id.endsWith('-invalid'));
