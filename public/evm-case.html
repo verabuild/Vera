@@ -276,10 +276,33 @@ function renderExport() {
   $('download-report').addEventListener('click', downloadReport);
 }
 
+
+function tokenHistory(usd) {
+  const trade = evidence().find(x=>x.id==='evm-token-trade-history');
+  const history = evidence().find(x=>x.id==='evm-token-candles');
+  const candles = (history?.metadata?.candles || []).filter(c=>[c.t,c.o,c.h,c.l,c.c,c.v].every(Number.isFinite));
+  let chart = '<div class="empty">'+esc(history?.detail || 'Historical price coverage is not connected for this chain.')+'</div>';
+  if(candles.length) {
+    const w=720,h=280, left=12, right=708, top=18, bottom=180;
+    const lo=Math.min(...candles.map(c=>c.l)),hi=Math.max(...candles.map(c=>c.h)),maxV=Math.max(...candles.map(c=>c.v),1);
+    const y=v=>bottom-(v-lo)/(hi-lo||Math.max(hi*0.001,1e-15))*(bottom-top);
+    const step=(right-left)/candles.length;
+    chart='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="Hourly USD price candlesticks and volume bars" style="width:100%;height:auto">'+candles.map((c,i)=>{
+      const x=left+(i+.5)*step, col=c.c>=c.o?'#39b88a':'#e56a75', bw=Math.max(2,step*.62);
+      return '<g><title>'+esc(new Date(c.t).toISOString()+' · O '+usd(c.o)+' H '+usd(c.h)+' L '+usd(c.l)+' C '+usd(c.c)+' Volume '+usd(c.v))+'</title><line x1="'+x+'" y1="'+y(c.h)+'" x2="'+x+'" y2="'+y(c.l)+'" stroke="'+col+'"/><rect x="'+(x-bw/2)+'" y="'+Math.min(y(c.o),y(c.c))+'" width="'+bw+'" height="'+Math.max(1,Math.abs(y(c.o)-y(c.c)))+'" fill="'+col+'"/><rect x="'+(x-bw/2)+'" y="'+(260-c.v/maxV*65)+'" width="'+bw+'" height="'+(c.v/maxV*65)+'" fill="'+col+'" opacity=".7"/></g>';
+    }).join('')+'</svg>'+fact('Price range',usd(lo)+' – '+usd(hi))+fact('UTC range',new Date(candles[0].t).toLocaleString()+' – '+new Date(candles.at(-1).t).toLocaleString());
+  }
+  const trades=trade?.metadata?.trades;
+  const tape=Array.isArray(trades)&&trades.length?'<div style="overflow:auto"><table style="width:100%;text-align:left;font-size:13px;border-spacing:0 12px"><thead><tr><th>Time</th><th>Side</th><th>Value</th><th>Price</th><th>Trader</th><th>Transaction</th></tr></thead><tbody>'+trades.map(t=>'<tr><td>'+esc(t.time?new Date(t.time).toLocaleString():'Unavailable')+'</td><td style="color:'+(t.side==='buy'?'#39b88a':'#e56a75')+'">'+esc(t.side.toUpperCase())+'</td><td>'+esc(usd(t.valueUsd))+'</td><td>'+esc(usd(t.priceUsd))+'</td><td>'+esc(short(t.trader))+'</td><td>'+(/^0x[0-9a-f]{64}$/i.test(t.tx||'')?'<a target="_blank" rel="noopener noreferrer" href="https://robinhoodchain.blockscout.com/tx/'+t.tx+'">'+esc(short(t.tx))+'</a>':'Unavailable')+'</td></tr>').join('')+'</tbody></table></div>':'<div class="empty">'+esc(Array.isArray(trades)?'No recent swaps returned':trade?.detail||'Trade history coverage is not connected for this chain.')+'</div>';
+  return '<div class="overview-grid">'+card('MARKET CHART','Hourly price & volume','Provider snapshot · up to 48 returned hourly candles',chart,true)+card('TRADE HISTORY','Recent buys and sells','Up to 50 swaps at investigation time; not ordinary transfers',tape,true)+'</div>';
+}
+
 function renderTokenIntelligence() {
   if (!report) return;
   const token = (key) => metaFor('evm-token-' + key, 'value');
-  const market = evidence().find(x => x.id === 'evm-token-market');
+  const dexMarket = evidence().find(x => x.id === 'evm-token-market');
+  const profile = evidence().find(x => x.id === 'evm-token-robinhood-profile');
+  const market = profile?.state === 'SUPPORTED' ? profile : dexMarket;
   const m = market?.metadata || {};
   const usd = (v) => typeof v === 'number' && Number.isFinite(v) ? new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:v>0&&v<0.01?12:2}).format(v) : 'Unavailable';
   const count = (v) => typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString('en-US') : 'Unavailable';
@@ -291,19 +314,19 @@ function renderTokenIntelligence() {
       return d === 0 ? digits : digits.slice(0,-d) + (digits.slice(-d).replace(/0+$/,'') ? '.' + digits.slice(-d).replace(/0+$/,'') : '');
     } catch { return 'Unavailable'; }
   })();
-  if (!evidence().some(x => x.id === 'evm-token-totalSupply' && x.state === 'VERIFIED')) {
+  if (!evidence().some(x => x.id === 'evm-token-totalSupply' && x.state === 'VERIFIED') && market?.state !== 'SUPPORTED') {
     $('pane-content').innerHTML = '<div class="empty">Token metadata could not be confirmed for this address on the selected network. This may be a non-token contract or an unavailable provider.</div>';
     return;
   }
   $('pane-content').innerHTML = '<div class="metrics">' +
     metric('Market cap',usd(m.marketCap),'Provider estimate; not FDV') +
-    metric('Token price',usd(m.priceUsd),'USD · selected pool') +
-    metric('Liquidity',usd(m.liquidityUsd),'Selected pool') +
+    metric('Token price',usd(m.priceUsd),'USD · provider snapshot') +
+    metric('Liquidity',usd(m.liquidityUsd),'Provider snapshot') +
     metric('24h volume',usd(m.volume24h),'Selected pool') + '</div><div class="overview-grid">' +
-    card('TOKEN IDENTITY', (token('name') || 'Token') + ' · ' + (token('symbol') || 'Unknown symbol'), 'Contract-reported metadata, not a trust signal.', fact('Contract address',report.input) + fact('Network',report.chainId) + fact('Total supply',supply) + fact('Decimals',token('decimals') ?? 'Unavailable') + fact('Creator address','Unavailable') + fact('Owner response',metaFor('evm-contract-owner','owner') ?? 'Unavailable')) +
+    card('TOKEN IDENTITY', (token('name') || 'Token') + ' · ' + (token('symbol') || 'Unknown symbol'), 'Contract-reported metadata, not a trust signal.', fact('Contract address',report.input) + fact('Network',report.chainId) + fact('Total supply',supply) + fact('Decimals',token('decimals') ?? 'Unavailable') + fact('Creator address',m.creator ?? 'Unavailable') + fact('Owner response',metaFor('evm-contract-owner','owner') ?? 'Unavailable')) +
     card('MARKET SNAPSHOT','Trading and valuation',market?.detail || 'No market evidence was returned.',fact('Fully diluted valuation',usd(m.fdv)) + fact('24h buys',count(m.buys24h)) + fact('24h sells',count(m.sells24h)) + fact('Indexed pools',count(m.indexedPools)) + fact('DEX',m.dex ?? 'Unavailable') + fact('Pool address',m.pairAddress ?? 'Unavailable') + fact('Source',market?.source ?? 'Unavailable') + fact('Observed at',market?.observedAt ?? 'Unavailable')) +
-    card('CREATOR ECONOMICS','Creator earnings and fees','Verified launchpad-specific data is required. Ordinary pool fees are not creator earnings.',fact('Lifetime creator earnings','Unavailable') + fact('Claimed fees','Unavailable') + fact('Unclaimed fees','Unavailable') + fact('Creator fee rate','Unavailable') + fact('Graduation status','Unavailable'),true) +
-    '</div><div class="disclosure">Market figures are provider-reported snapshots, not a security verdict. Unavailable values are not zero. Creator fee coverage requires a verified protocol-specific integration.</div>';
+    card('CREATOR ECONOMICS','Creator earnings and fees','Verified launchpad-specific data is required. Ordinary pool fees are not creator earnings.',fact('Lifetime creator earnings','Unavailable') + fact('Claimed fees','Unavailable') + fact('Unclaimed fees','Unavailable') + fact('Creator fee rate','Unavailable') + fact('Graduation status',m.graduation ?? 'Unavailable') + fact('Launchpad',m.launchpad ?? 'Unavailable') + fact('Holders',count(m.holders)) + fact('Top ten holders',typeof m.top10Pct==='number'?m.top10Pct+'%':'Unavailable'),true) +
+    '</div>'+ tokenHistory(usd) + '<div class="disclosure">Market figures are provider-reported snapshots, not a security verdict. Unavailable values are not zero. Creator fee coverage requires a verified protocol-specific integration.</div>';
 }
 
 const views = {
