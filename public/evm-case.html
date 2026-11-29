@@ -109,6 +109,7 @@ const esc = (value) => String(value ?? 'Not returned').replace(/[&<>"']/g, (char
 const short = (value) => typeof value === 'string' && value.length > 25 ? value.slice(0, 12) + '…' + value.slice(-8) : value;
 const evidence = () => report?.assessment?.evidence ?? [];
 const metaFor = (id, key) => evidence().find((item) => item.id === id)?.metadata?.[key];
+const lookup = (id) => evidence().find(item => item.id === id || item.id === id + '-unavailable');
 const countState = (state) => evidence().filter((item) => item.state === state).length;
 const statusPill = (item) => '<span class="pill ' + (item.state === 'UNKNOWN' ? 'unknown' : item.severity === 'high' ? 'high' : '') + '">' + esc(item.state) + '</span>';
 const formatNative = (wei, unit) => { try { const value = BigInt(wei); const whole = value / 1000000000000000000n; const fraction = (value % 1000000000000000000n).toString().padStart(18,'0').slice(0,6).replace(/0+$/,''); return whole.toString() + (fraction ? '.' + fraction : '') + ' ' + (unit || 'native units'); } catch { return 'Not returned'; } };
@@ -136,16 +137,18 @@ function renderOverview() {
     '</div>' + warning;
 }
 function renderTransfers() {
+  const trade = lookup('evm-token-trade-history');
   const transferEvidence = evidence().filter(x => x.metadata && Array.isArray(x.metadata.transfers));
   const rows = transferEvidence.flatMap(item => item.metadata.transfers.map(t => ({...t, source:item.source, id:item.id})));
-  const table = rows.length ? '<div class="transfer-table-wrap"><table class="transfer-table"><thead><tr><th>Token contract</th><th>From</th><th>To</th><th>Raw amount</th><th>Transaction</th></tr></thead><tbody>' + rows.map(t => '<tr><td>' + esc(short(t.token)) + '</td><td>' + esc(short(t.from)) + '</td><td>' + esc(short(t.to)) + '</td><td>' + esc(t.rawAmount ?? 'Not returned') + '</td><td>' + esc(short(t.transactionHash)) + '</td></tr>').join('') + '</tbody></table></div>' : '<div class="empty">No decoded ERC-20 transfer rows were returned for this investigation. The current adapter does not provide a complete native-transfer or full account history.</div>';
+  const table = rows.length ? '<div class="transfer-table-wrap"><table class="transfer-table"><thead><tr><th>Token contract</th><th>From</th><th>To</th><th>Raw amount</th><th>Transaction</th></tr></thead><tbody>' + rows.map(t => '<tr><td>' + esc(short(t.token)) + '</td><td>' + esc(short(t.from)) + '</td><td>' + esc(short(t.to)) + '</td><td>' + esc(t.rawAmount ?? 'Not returned') + '</td><td>' + esc(short(t.transactionHash)) + '</td></tr>').join('') + '</tbody></table></div>' : '<div class="empty">' + esc(transferEvidence.length ? 'No ERC-20 transfers were observed in the returned block window.' : (lookup('evm-' + (type === 'ADDRESS' ? 'address' : 'contract') + '-token-transfer-history')?.detail || 'This case has no transfer evidence.')) + '</div>';
   $('pane-content').innerHTML = '<div class="metrics">' + metric('Transfer rows', rows.length, 'Rows returned in evidence metadata') + metric('Transfer evidence items', transferEvidence.length, 'Evidence records containing transfer arrays') + metric('History scope', 'Bounded', 'Recent window only; not a complete history') + metric('Network', report.chainId, 'Selected EVM network') + '</div>' + card('ACTIVITY / TRANSFER EVENTS', 'Observed ERC-20 transfers', 'Amounts are raw token units where decimals have not been resolved. Addresses and hashes are linked to no identity or intent.', table, true) + card('COVERAGE LIMIT', 'What this activity view excludes', 'The current adapter does not retrieve a complete native-asset history, all internal calls or older token events.', '<div class="finding-list"><div class="finding"><i></i><div><strong>Bounded recent window</strong><small>Only recent standard ERC-20 Transfer events are queried.</small></div></div><div class="finding"><i></i><div><strong>Native transfers and internal calls</strong><small>These are not represented in this transfer table.</small></div></div></div>', true);
+  if (trade) $('pane-content').innerHTML += tokenTradeTape();
 }
 
 function renderAnalytics() {
-  const transferRecord = evidence().find(item => item.id === 'evm-address-token-transfer-history');
+  const transferRecord = lookup('evm-' + (type === 'ADDRESS' ? 'address' : 'contract') + '-token-transfer-history');
   const transfers = Array.isArray(transferRecord?.metadata?.transfers) ? transferRecord.metadata.transfers : [];
-  const unavailable = evidence().find(item => item.id === 'evm-address-token-transfer-history-unavailable');
+  const unavailable = transferRecord?.state === 'UNKNOWN';
   const target = String(report.input || '').toLowerCase();
   const incoming = transfers.filter(item => String(item.to || '').toLowerCase() === target);
   const outgoing = transfers.filter(item => String(item.from || '').toLowerCase() === target);
@@ -164,19 +167,19 @@ function renderAnalytics() {
     '<div class="analytics-stat"><span>Outgoing events</span><strong>' + outgoing.length + '</strong><small>From the investigated address</small></div>' +
     '<div class="analytics-stat"><span>Unique counterparties</span><strong>' + counterparties.size + '</strong><small>Distinct addresses in returned events</small></div></div>';
   if (type !== 'ADDRESS') {
-    $('pane-content').innerHTML = '<div class="analytics-empty">The current ' + esc(type.toLowerCase()) + ' adapter returns contract metadata and bytecode observations, but no address activity series. No transaction graph or activity trend can be calculated from this response. The metrics below are limited to the evidence actually returned.</div><div class="analytics-statline" style="margin-top:12px">' +
-      '<div class="analytics-stat"><span>Evidence records</span><strong>' + evidence().length + '</strong><small>Current response</small></div>' +
-      '<div class="analytics-stat"><span>Verified</span><strong>' + countState('VERIFIED') + '</strong><small>Observed or validated</small></div>' +
-      '<div class="analytics-stat"><span>Supported</span><strong>' + countState('SUPPORTED') + '</strong><small>Evidence-backed signals</small></div>' +
-      '<div class="analytics-stat"><span>Unknown</span><strong>' + countState('UNKNOWN') + '</strong><small>Unavailable or incomplete</small></div></div>' +
-      '<div class="analytics-grid">' + analyticsCard('EVIDENCE DISTRIBUTION','Returned evidence by state','Counts of the actual evidence records returned.',stateDistributionSvg()) + '</div>';
+    const history = lookup('evm-token-candles');
+    const transferChart = transfers.length
+      ? analyticsCard('ON-CHAIN ACTIVITY','ERC-20 transfer events','Events emitted by this contract, grouped by block range.',timelineSvg(transfers),true)
+      : '<div class="analytics-empty">' + esc(unavailable ? transferRecord.detail : transferRecord ? 'No ERC-20 transfer events were observed in the returned block window.' : 'This case has no contract transfer evidence.') + '</div>';
+    $('pane-content').innerHTML = (history ? tokenChart() : '') + '<div class="analytics-grid">' +
+      transferChart + analyticsCard('EVIDENCE DISTRIBUTION','Returned evidence by state','Counts of the evidence records in this case.',stateDistributionSvg()) + '</div>';
     return;
   }
   if (!transferRecord || !transfers.length) {
     $('pane-content').innerHTML = '<div class="analytics-statline">' +
       '<div class="analytics-stat"><span>Account nonce</span><strong>' + esc(nonce ?? '—') + '</strong><small>RPC transaction count; not a transfer count</small></div>' +
       '<div class="analytics-stat"><span>Native balance</span><strong>' + esc(balanceWei !== undefined ? formatNative(balanceWei,symbol) : '—') + '</strong><small>Latest balance observation</small></div>' +
-      '<div class="analytics-stat"><span>Transfer events</span><strong>0</strong><small>None returned in this response</small></div>' +
+      '<div class="analytics-stat"><span>Transfer events</span><strong>' + (unavailable ? 'Unavailable' : '0') + '</strong><small>Latest block window</small></div>' +
       '<div class="analytics-stat"><span>Counterparties</span><strong>0</strong><small>No relationships to plot</small></div></div>' +
       '<div class="analytics-empty">' + (unavailable ? 'The RPC could not retrieve the bounded recent ERC-20 transfer window. ' : 'No standard ERC-20 transfer events were returned in the bounded recent window. ') + 'VERA will not draw empty or inferred transaction relationships. Native transfers, internal calls and older activity are outside this adapter’s current coverage.</div>' +
       '<div class="analytics-grid" style="margin-top:12px">' + analyticsCard('EVIDENCE DISTRIBUTION','Returned evidence by state','Counts of the actual evidence records returned.',stateDistributionSvg()) + '</div>';
@@ -248,18 +251,34 @@ function relationshipSvg(rows,target) {
 }
 
 function renderControls() {
-  const keys = ['implementation','admin','beacon'];
-  const rows = keys.map(key => {
-    const item = evidence().find(x => x.id === 'evm-eip1967-' + key || x.id === 'evm-eip1967-' + key + '-unavailable');
-    return item ? '<div class="finding"><i></i><div><strong>' + esc(item.title) + '</strong><small>' + esc(item.detail) + '</small></div></div>' : '';
-  }).join('');
-  const owner = evidence().find(x => x.id === 'evm-contract-owner' || x.id === 'evm-contract-owner-unavailable');
-  const bytecode = evidence().find(x => x.id === 'evm-contract-code-present' || x.id === 'evm-account-no-contract-code');
+  const bytecode = lookup('evm-contract-code-present') || lookup('evm-account-no-contract-code');
+  const market = lookup('evm-token-robinhood-profile');
+  const owner = lookup('evm-contract-owner');
+  const pending = lookup('evm-contract-pending-owner');
+  const paused = lookup('evm-contract-paused');
+  const zeroAddress = /^0x0{40}$/i;
+  const ownerValue = (item, key) => {
+    const address = item?.metadata?.[key];
+    return typeof address === 'string' && zeroAddress.test(address) ? 'Zero address returned' : address ?? 'Unavailable';
+  };
+  const rows = [
+    ...['implementation','admin','beacon'].map(key => lookup('evm-eip1967-' + key)),
+    lookup('evm-contract-beacon-target'),
+    lookup('evm-contract-minimal-proxy')
+  ].filter(Boolean).map(item => '<div class="finding"><i></i><div><strong>' + esc(item.title) + '</strong><small>' + esc(item.detail) + ' · ' + esc(item.source) + '</small></div></div>').join('');
+  const pauseState = paused?.metadata?.paused;
   $('pane-content').innerHTML = '<div class="overview-grid">' +
-    card('RUNTIME / BYTECODE', 'Contract code observation', bytecode?.detail || 'No contract bytecode evidence was returned for this address.', '<div class="fact-list">' + fact('Contract address', report.input) + fact('Network', savedCase.chainLabel || report.chainId) + fact('Record state', bytecode?.state || 'Not returned') + fact('Source', bytecode?.source || 'Not returned') + fact('Bytecode size', bytecode?.metadata?.bytecodeBytes !== undefined ? bytecode.metadata.bytecodeBytes + ' bytes' : 'Not returned') + '</div>') +
-    card('OWNER INTERFACE', 'Standard owner() response', owner?.detail || 'No owner() evidence was returned.', '<div class="fact-list">' + fact('Owner address', owner?.metadata?.owner || 'Not returned') + fact('Record state', owner?.state || 'Not returned') + fact('Source', owner?.source || 'Not returned') + '</div>') +
-    card('EIP-1967 / PROXY SIGNALS', 'Standard storage slots', 'These checks cover standard EIP-1967 slots only. Empty slots do not rule out custom proxy patterns.', '<div class="finding-list">' + (rows || '<div class="empty">No EIP-1967 slot evidence was returned for this investigation.</div>') + '</div>', true) +
-    card('ANALYSIS BOUNDARY', 'Deep contract review is not complete', 'The baseline adapter does not perform full source verification, arbitrary privileged-function analysis, custom proxy detection or independent audit retrieval.', '<div class="pill unknown">PARTIAL CONTRACT COVERAGE</div><p>Do not interpret the absence of a detected standard slot or owner response as proof that a contract has no privileged controls.</p>', true) + '</div>';
+    card('CONTRACT IDENTITY','Runtime bytecode',bytecode?.detail || 'Runtime bytecode could not be confirmed for this case.',
+      '<div class="fact-list">' + fact('Contract address',report.input) + fact('Network',savedCase.chainLabel || report.chainId) +
+      fact('Bytecode size',bytecode?.metadata?.bytecodeBytes !== undefined ? bytecode.metadata.bytecodeBytes + ' bytes' : 'Unavailable') +
+      (market?.metadata?.creator ? fact('Creator or deployer (Crius)',market.metadata.creator) : '') + '</div>') +
+    card('STANDARD INTERFACES','Ownership and pause state','These are read-only interface responses. Permission to call specific functions requires verified source or protocol documentation.',
+      '<div class="fact-list">' + fact('owner()',ownerValue(owner,'owner')) + fact('pendingOwner()',ownerValue(pending,'pendingOwner')) +
+      fact('paused()',pauseState === true ? 'Paused' : pauseState === false ? 'Not paused' : 'Unavailable') + '</div>' +
+      '<div class="finding-list">' + [owner,pending,paused].filter(Boolean).map(item => '<div class="finding"><i></i><div><strong>' + esc(item.title) + '</strong><small>' + esc(item.detail) + ' · ' + esc(item.source) + '</small></div></div>').join('') + '</div>') +
+    card('PROXY REVIEW','Standard proxy evidence','Covers EIP-1967 slots, the beacon target when one is reported, and standard ERC-1167 clone bytecode. Custom delegation and upgrade authority require further review.',
+      '<div class="finding-list">' + (rows || '<div class="empty">No standard proxy evidence was returned for this case.</div>') + '</div>',true) +
+    card('COVERAGE','Checks requiring further evidence','Verified source, role-based permissions, custom proxy patterns and privileged functions require additional evidence.', '',true) + '</div>';
 }
 function renderEvidence() {
   $('pane-content').innerHTML = '<div class="metrics">' + metric('Evidence items', evidence().length, 'Records returned by this request') + metric('Sources', new Set(evidence().map(x => x.source)).size, 'Distinct source labels') + metric('Unknown', countState('UNKNOWN'), 'Unresolved evidence records') + metric('Observed at', new Date(report.createdAt).toLocaleTimeString(), 'Local browser time') + '</div><div class="evidence-list">' + evidence().map(item => {
@@ -269,7 +288,15 @@ function renderEvidence() {
 }
 function renderNotes() {
   $('pane-content').innerHTML = card('ANALYST WORKSPACE', 'Investigator notes', 'Keep hypotheses and follow-up tasks separate from on-chain observations. Notes stay in this browser session and are included only when you export the report.', '<textarea class="notes" id="case-notes" placeholder="Record questions, hypotheses and next verification steps…">' + esc(notes) + '</textarea><div class="note-foot">Notes are not sent to VERA or stored on the server.</div>', true);
-  $('case-notes').addEventListener('input', (event) => { notes = event.target.value; });
+  $('case-notes').addEventListener('input', (event) => {
+    notes = event.target.value;
+    savedCase.notes = notes;
+    try {
+      sessionStorage.setItem('vera:evm-case', JSON.stringify(savedCase));
+    } catch {
+      $('pane-content').querySelector('.note-foot').textContent = 'Browser storage is unavailable. Export this case to keep your edits.';
+    }
+  });
 }
 function renderExport() {
   $('pane-content').innerHTML = card('CASE HANDOFF', 'Export investigation report', 'Download the complete API response with the evidence array and assessment. Investigator notes are appended locally.', '<div class="fact-list">' + fact('Network', report.chainId) + fact('Investigation type', report.inputType) + fact('Address', report.input) + fact('Evidence records', evidence().length) + fact('Generated', new Date(report.createdAt).toLocaleString()) + '</div><button class="run" id="download-report" type="button" style="margin-top:16px">Download JSON report ↓</button>', true);
@@ -277,9 +304,9 @@ function renderExport() {
 }
 
 
-function tokenHistory(usd) {
-  const trade = evidence().find(x=>x.id==='evm-token-trade-history');
-  const history = evidence().find(x=>x.id==='evm-token-candles');
+const usd = (v) => typeof v === 'number' && Number.isFinite(v) ? new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:v>0&&v<0.01?12:2}).format(v) : 'Unavailable';
+function tokenChart() {
+  const history = lookup('evm-token-candles');
   const candles = (history?.metadata?.candles || []).filter(c=>[c.t,c.o,c.h,c.l,c.c,c.v].every(Number.isFinite));
   let chart = '<div class="empty">'+esc(history?.detail || 'Historical price coverage is not connected for this chain.')+'</div>';
   if(candles.length) {
@@ -290,11 +317,15 @@ function tokenHistory(usd) {
     chart='<svg viewBox="0 0 '+w+' '+h+'" role="img" aria-label="Hourly USD price candlesticks and volume bars" style="width:100%;height:auto">'+candles.map((c,i)=>{
       const x=left+(i+.5)*step, col=c.c>=c.o?'#39b88a':'#e56a75', bw=Math.max(2,step*.62);
       return '<g><title>'+esc(new Date(c.t).toISOString()+' · O '+usd(c.o)+' H '+usd(c.h)+' L '+usd(c.l)+' C '+usd(c.c)+' Volume '+usd(c.v))+'</title><line x1="'+x+'" y1="'+y(c.h)+'" x2="'+x+'" y2="'+y(c.l)+'" stroke="'+col+'"/><rect x="'+(x-bw/2)+'" y="'+Math.min(y(c.o),y(c.c))+'" width="'+bw+'" height="'+Math.max(1,Math.abs(y(c.o)-y(c.c)))+'" fill="'+col+'"/><rect x="'+(x-bw/2)+'" y="'+(260-c.v/maxV*65)+'" width="'+bw+'" height="'+(c.v/maxV*65)+'" fill="'+col+'" opacity=".7"/></g>';
-    }).join('')+'</svg>'+fact('Price range',usd(lo)+' – '+usd(hi))+fact('UTC range',new Date(candles[0].t).toLocaleString()+' – '+new Date(candles.at(-1).t).toLocaleString());
+    }).join('')+'</svg>'+fact('Price range',usd(lo)+' – '+usd(hi))+fact('UTC range',new Date(candles[0].t).toISOString()+' – '+new Date(candles.at(-1).t).toISOString());
   }
+  return '<div class="overview-grid">'+card('MARKET CHART','Hourly price & volume','Provider snapshot · up to 48 returned hourly candles',chart,true)+'</div>';
+}
+function tokenTradeTape() {
+  const trade = lookup('evm-token-trade-history');
   const trades=trade?.metadata?.trades;
   const tape=Array.isArray(trades)&&trades.length?'<div style="overflow:auto"><table style="width:100%;text-align:left;font-size:13px;border-spacing:0 12px"><thead><tr><th>Time</th><th>Side</th><th>Value</th><th>Price</th><th>Trader</th><th>Transaction</th></tr></thead><tbody>'+trades.map(t=>'<tr><td>'+esc(t.time?new Date(t.time).toLocaleString():'Unavailable')+'</td><td style="color:'+(t.side==='buy'?'#39b88a':'#e56a75')+'">'+esc(t.side.toUpperCase())+'</td><td>'+esc(usd(t.valueUsd))+'</td><td>'+esc(usd(t.priceUsd))+'</td><td>'+esc(short(t.trader))+'</td><td>'+(/^0x[0-9a-f]{64}$/i.test(t.tx||'')?'<a target="_blank" rel="noopener noreferrer" href="https://robinhoodchain.blockscout.com/tx/'+t.tx+'">'+esc(short(t.tx))+'</a>':'Unavailable')+'</td></tr>').join('')+'</tbody></table></div>':'<div class="empty">'+esc(Array.isArray(trades)?'No recent swaps returned':trade?.detail||'Trade history coverage is not connected for this chain.')+'</div>';
-  return '<div class="overview-grid">'+card('MARKET CHART','Hourly price & volume','Provider snapshot · up to 48 returned hourly candles',chart,true)+card('TRADE HISTORY','Recent buys and sells','Up to 50 swaps at investigation time; not ordinary transfers',tape,true)+'</div>';
+  return '<div class="overview-grid">'+card('TRADE HISTORY','Recent buys and sells','Up to 50 swaps at investigation time; not ordinary transfers',tape,true)+'</div>';
 }
 
 function renderTokenIntelligence() {
@@ -304,7 +335,6 @@ function renderTokenIntelligence() {
   const profile = evidence().find(x => x.id === 'evm-token-robinhood-profile');
   const market = profile?.state === 'SUPPORTED' ? profile : dexMarket;
   const m = market?.metadata || {};
-  const usd = (v) => typeof v === 'number' && Number.isFinite(v) ? new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:v>0&&v<0.01?12:2}).format(v) : 'Unavailable';
   const count = (v) => typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString('en-US') : 'Unavailable';
   const supply = (() => {
     try {
@@ -326,7 +356,7 @@ function renderTokenIntelligence() {
     card('TOKEN IDENTITY', (token('name') || 'Token') + ' · ' + (token('symbol') || 'Unknown symbol'), 'Contract-reported metadata, not a trust signal.', fact('Contract address',report.input) + fact('Network',report.chainId) + fact('Total supply',supply) + fact('Decimals',token('decimals') ?? 'Unavailable') + fact('Creator address',m.creator ?? 'Unavailable') + fact('Owner response',metaFor('evm-contract-owner','owner') ?? 'Unavailable')) +
     card('MARKET SNAPSHOT','Trading and valuation',market?.detail || 'No market evidence was returned.',fact('Fully diluted valuation',usd(m.fdv)) + fact('24h buys',count(m.buys24h)) + fact('24h sells',count(m.sells24h)) + fact('Indexed pools',count(m.indexedPools)) + fact('DEX',m.dex ?? 'Unavailable') + fact('Pool address',m.pairAddress ?? 'Unavailable') + fact('Source',market?.source ?? 'Unavailable') + fact('Observed at',market?.observedAt ?? 'Unavailable')) +
     card('CREATOR ECONOMICS','Creator earnings and fees','Verified launchpad-specific data is required. Ordinary pool fees are not creator earnings.',fact('Lifetime creator earnings','Unavailable') + fact('Claimed fees','Unavailable') + fact('Unclaimed fees','Unavailable') + fact('Creator fee rate','Unavailable') + fact('Graduation status',m.graduation ?? 'Unavailable') + fact('Launchpad',m.launchpad ?? 'Unavailable') + fact('Holders',count(m.holders)) + fact('Top ten holders',typeof m.top10Pct==='number'?m.top10Pct+'%':'Unavailable'),true) +
-    '</div>'+ tokenHistory(usd) + '<div class="disclosure">Market figures are provider-reported snapshots, not a security verdict. Unavailable values are not zero. Creator fee coverage requires a verified protocol-specific integration.</div>';
+    '</div>'+ tokenChart() + tokenTradeTape() + '<div class="disclosure">Market figures are provider-reported snapshots, not a security verdict. Unavailable values are not zero. Creator fee coverage requires a verified protocol-specific integration.</div>';
 }
 
 const views = {
@@ -342,7 +372,12 @@ const views = {
 function setView(view) {
   if (!report || !Object.prototype.hasOwnProperty.call(views, view)) return;
   activeView = view;
-  navButtons.forEach(button => button.classList.toggle('active', button.dataset.view === view));
+  navButtons.forEach(button => {
+    const selected = button.dataset.view === view;
+    button.classList.toggle('active', selected);
+    if (selected) button.setAttribute('aria-current','true');
+    else button.removeAttribute('aria-current');
+  });
   const [kicker,title,description,render] = views[view];
   $('pane-kicker').textContent = kicker; $('pane-title').textContent = title; $('pane-description').textContent = description;
   render();
