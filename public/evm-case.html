@@ -253,10 +253,10 @@ function renderControls() {
     const item = evidence().find(x => x.id === 'evm-eip1967-' + key || x.id === 'evm-eip1967-' + key + '-unavailable');
     return item ? '<div class="finding"><i></i><div><strong>' + esc(item.title) + '</strong><small>' + esc(item.detail) + '</small></div></div>' : '';
   }).join('');
-  const owner = evidence().find(x => x.id.includes('contract-owner'));
+  const owner = evidence().find(x => x.id === 'evm-contract-owner' || x.id === 'evm-contract-owner-unavailable');
   const bytecode = evidence().find(x => x.id === 'evm-contract-code-present' || x.id === 'evm-account-no-contract-code');
   $('pane-content').innerHTML = '<div class="overview-grid">' +
-    card('RUNTIME / BYTECODE', 'Contract code observation', bytecode?.detail || 'No contract bytecode evidence was returned for this address.', '<div class="fact-list">' + fact('Record state', bytecode?.state || 'Not returned') + fact('Source', bytecode?.source || 'Not returned') + fact('Bytecode size', bytecode?.metadata?.bytecodeBytes !== undefined ? bytecode.metadata.bytecodeBytes + ' bytes' : 'Not returned') + '</div>') +
+    card('RUNTIME / BYTECODE', 'Contract code observation', bytecode?.detail || 'No contract bytecode evidence was returned for this address.', '<div class="fact-list">' + fact('Contract address', report.input) + fact('Network', savedCase.chainLabel || report.chainId) + fact('Record state', bytecode?.state || 'Not returned') + fact('Source', bytecode?.source || 'Not returned') + fact('Bytecode size', bytecode?.metadata?.bytecodeBytes !== undefined ? bytecode.metadata.bytecodeBytes + ' bytes' : 'Not returned') + '</div>') +
     card('OWNER INTERFACE', 'Standard owner() response', owner?.detail || 'No owner() evidence was returned.', '<div class="fact-list">' + fact('Owner address', owner?.metadata?.owner || 'Not returned') + fact('Record state', owner?.state || 'Not returned') + fact('Source', owner?.source || 'Not returned') + '</div>') +
     card('EIP-1967 / PROXY SIGNALS', 'Standard storage slots', 'These checks cover standard EIP-1967 slots only. Empty slots do not rule out custom proxy patterns.', '<div class="finding-list">' + (rows || '<div class="empty">No EIP-1967 slot evidence was returned for this investigation.</div>') + '</div>', true) +
     card('ANALYSIS BOUNDARY', 'Deep contract review is not complete', 'The baseline adapter does not perform full source verification, arbitrary privileged-function analysis, custom proxy detection or independent audit retrieval.', '<div class="pill unknown">PARTIAL CONTRACT COVERAGE</div><p>Do not interpret the absence of a detected standard slot or owner response as proof that a contract has no privileged controls.</p>', true) + '</div>';
@@ -371,7 +371,7 @@ if (savedCase && savedCase.report && savedCase.report.assessment && Array.isArra
   const hasToken = evidence().some(x => x.id === 'evm-token-totalSupply' && x.state === 'VERIFIED');
   const tokenButton = navButtons.find ? navButtons.find(x => x.dataset.view === 'token') : Array.from(navButtons).find(x => x.dataset.view === 'token');
   if (tokenButton) tokenButton.hidden = !hasToken && type !== 'TOKEN';
-  setView(hasToken || type === 'TOKEN' ? 'token' : 'overview');
+  setView(type === 'CONTRACT' ? 'controls' : hasToken || type === 'TOKEN' ? 'token' : 'overview');
 } else {
   $('case-title').textContent = 'No active case';
   $('case-meta').textContent = 'Start a new investigation to open a case file.';

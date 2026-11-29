@@ -174,7 +174,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (/^0x[0-9a-f]{40}$/i.test(address.trim()) && evidence.some(item => item.id === 'evm-contract-code-present')) {
       if (investigationType !== 'TOKEN') {
         try {
-          const token = await adapter.inspectToken({ chain: chainId as EvmChainId, address: address.trim() });
+          const token = await adapter.inspectToken({ chain: chainId as EvmChainId, address: address.trim() }, { includeContractControls: false });
           if (token.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED') && token.some(item => item.id === 'evm-token-decimals' && item.state === 'VERIFIED')) {
             evidence.push(...token.filter(item => item.id.startsWith('evm-token-')));
           }
