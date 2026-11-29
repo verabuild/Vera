@@ -51,6 +51,45 @@ async function tokenMarket(chainId: EvmChainId, address: string): Promise<Eviden
   } catch { return unavailable('Market provider request failed or timed out.'); }
 }
 
+
+async function robinhoodTokenData(address: string): Promise<Evidence[]> {
+  const num = (v: unknown): number | null => {
+    if (typeof v !== 'number' && (typeof v !== 'string' || !v.trim())) return null;
+    const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const root = 'https://api.crius.sh/v1/robinhood/token/' + address.toLowerCase();
+  const read = async (suffix: string) => {
+    const headers: Record<string,string> = { accept: 'application/json' };
+    if (process.env.CRIUS_API_KEY) headers['x-api-key'] = process.env.CRIUS_API_KEY;
+    const r = await fetch(root + suffix, { headers, signal: AbortSignal.timeout(6500) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const body = await r.json();
+    if (body?.meta?.chain !== 'robinhood' || body.data == null) throw new Error('Unexpected response');
+    return body.data;
+  };
+  const record = async (id: string, title: string, suffix: string, parse: (d: any) => Record<string, unknown>): Promise<Evidence> => {
+    const base = { id, title, source: 'Crius / Robinhood Chain', severity: 'info' as const, observedAt: new Date().toISOString() };
+    try { return { ...base, state: 'SUPPORTED', detail: 'Provider-reported snapshot; not independently verified on chain.', metadata: parse(await read(suffix)) }; }
+    catch (error) { return { ...base, state: 'UNKNOWN', detail: 'Provider lookup unavailable: ' + (error instanceof Error && /^HTTP \d{3}$/.test(error.message) ? error.message : 'request or schema failure') }; }
+  };
+  return Promise.all([
+    record('evm-token-robinhood-profile','Robinhood token market profile','',d => {
+      if (!d || Array.isArray(d) || !d.market || !d.price) throw new Error('Invalid profile');
+      if (d.address && String(d.address).toLowerCase() !== address.toLowerCase()) throw new Error('Address mismatch');
+      return { priceUsd: num(d.price.usd), marketCap: num(d.market.market_cap_usd), fdv: num(d.market.fdv_usd), liquidityUsd: num(d.market.liquidity_usd), indexedPools: num(d.market.pools_count), volume24h: num(d.stats?.volume_usd?.['24h'] ?? d.stats?.volume?.['24h']), buys24h: num(d.stats?.buys?.['24h']), sells24h: num(d.stats?.sells?.['24h']), holders: num(d.holders?.count), top10Pct: num(d.holders?.top10_pct), creator: d.launch?.creator ?? d.creation?.deployer ?? null, graduation: d.launch?.status ?? null, progressPct: num(d.launch?.progress_pct), launchpad: d.launch?.launchpad ?? null, dex: d.price.source_pool ?? null };
+    }),
+    record('evm-token-trade-history','Recent swaps','/trades?limit=50',d => {
+      if (!Array.isArray(d)) throw new Error('Invalid trades');
+      return { trades: d.slice(0,50).filter(t => t && ['buy','sell'].includes(t.type)).map(t => ({ side:t.type, time:num(t.ts), valueUsd:num(t.value_usd), priceUsd:num(t.price_usd), amount:num(t.amount_base), trader:t.trader, tx:t.tx, dex:t.dex })) };
+    }),
+    record('evm-token-candles','Hourly price and volume history','/candles?interval=1h&limit=48&continuous=false',d => {
+      if (d.currency !== 'usd' || !Array.isArray(d.t) || !['o','h','l','c','v'].every(k => Array.isArray(d[k]) && d[k].length === d.t.length)) throw new Error('Invalid candles');
+      const candles = d.t.map((t: unknown,i: number) => ({t:num(t),o:num(d.o[i]),h:num(d.h[i]),l:num(d.l[i]),c:num(d.c[i]),v:num(d.v[i])})).filter((c: any) => Object.values(c).every(v => v !== null) && c.h >= Math.max(c.o,c.c,c.l) && c.l <= Math.min(c.o,c.c)).sort((a: any,b: any)=>a.t-b.t).slice(-48);
+      return { candles };
+    })
+  ]);
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -142,7 +181,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         } catch { /* Preserve original contract evidence. */ }
       }
       if (investigationType === 'TOKEN' || evidence.some(item => item.id === 'evm-token-totalSupply' && item.state === 'VERIFIED')) {
-        evidence.push(await tokenMarket(chainId as EvmChainId, address.trim()));
+        const marketResults = await Promise.all([tokenMarket(chainId as EvmChainId, address.trim()), ...(chainId === 'robinhood' ? [robinhoodTokenData(address.trim())] : [])]);
+        evidence.push(...marketResults.flat());
         evidence.push({ id: 'evm-token-creator-fees', title: 'Creator earnings not verified', detail: 'Creator, lifetime earnings, claimed and unclaimed fees, and graduation require a verified launchpad or fee-distributor adapter. Trading volume and ordinary pool fees are not creator earnings.', state: 'UNKNOWN', severity: 'info', source: 'VERA coverage disclosure', observedAt: new Date().toISOString() });
       }
     }
