@@ -53,6 +53,7 @@ const questions = [
   ["What is the announced supply?", "The announced total supply is 1,000,000,000 $VERA. The on-chain supply has not yet been verified."],
   ["Which network is $VERA on?", "Robinhood Chain. Official contract: 0xbaf6033ccd41734acc7e14038c9b06910543650e."],
   ["Which launch platform will be used?", "The official purchase link is available above."],
+  ["What is the status of $VERA on Elysium?", "Vera has retired its earlier Elysium launch. That contract remains onchain. Vera will announce any new Elysium launch date and contract address through its official channels."],
   ["What will $VERA do?", "The utility roadmap focuses on advanced investigation credits, validated threat-intelligence contributions and ecosystem participation. These token-linked features are planned development milestones, distinct from Vera's existing investigation product."],
   ["Will users need $VERA to use Vera safely?", "No. Essential safety information remains accessible without token ownership. Token-linked features are intended to extend the experience."],
   ["Is there a price or promised return?", "No. This page makes no price, profit, backing, trading-volume or future-value promise."]
